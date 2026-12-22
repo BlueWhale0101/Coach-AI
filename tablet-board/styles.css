@@ -182,6 +182,7 @@ button:disabled {
   overflow-y: auto;
   display: grid;
   align-content: start;
+  grid-auto-rows: max-content;
   gap: 7px;
   scrollbar-color: #555D69 transparent;
 }
@@ -209,8 +210,7 @@ button:disabled {
 }
 
 .task-card.expanded {
-  z-index: 2;
-  min-height: 0;
+  background: var(--raised);
   box-shadow: 0 16px 34px rgba(0, 0, 0, 0.32);
 }
 
@@ -283,7 +283,9 @@ button:disabled {
   color: var(--secondary);
   font-size: calc(0.96rem * var(--text-scale));
   line-height: 1.35;
-  overflow: visible;
+  overflow-wrap: anywhere;
+  background: var(--raised);
+  border-radius: 0 0 6px 6px;
 }
 
 .task-details p {
@@ -896,3 +898,5 @@ button:disabled {
     grid-template-columns: repeat(7, minmax(104px, 1fr));
   }
 }
+
+.board-stale { position: fixed; bottom: 0.75rem; right: 0.75rem; z-index: 9; margin: 0; padding: 0.5rem 0.75rem; color: var(--text); background: var(--raised); border: 1px solid var(--border); border-radius: 8px; }

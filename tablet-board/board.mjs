@@ -18,7 +18,7 @@ import {
 import { StagedMutationController } from "./mutation-staging.mjs";
 import { DAY_END_MINUTE, PIXELS_PER_HOUR, formatTime, hourLabels, layoutDayEvents, minutesToPixels, visibleAllDayItems } from "./calendar-layout.mjs";
 import { VISIBLE_HOUR_OPTIONS, loadDisplaySettings, normalizeDisplaySettings, resetDisplaySettings, saveDisplaySettings, tintAlpha } from "./display-settings.mjs";
-import { validZone, onDay, addDays, bindTaskDoubleTap, computePaneHourPixels, isoDate, localDateKey, localTimeMinutes, pathForRoute, routeFromPath, startOfWeek, taskActionsForStatus, weekDays, weekRange } from "./view-helpers.mjs";
+import { boardContentKey, validZone, onDay, addDays, bindTaskDoubleTap, computePaneHourPixels, isoDate, localDateKey, localTimeMinutes, pathForRoute, routeFromPath, startOfWeek, taskActionsForStatus, weekDays, weekRange } from "./view-helpers.mjs";
 
 const STAGE_DELAY_MS = 5000;
 const AUTO_REFRESH_MS = 5 * 60 * 1000;
@@ -27,6 +27,10 @@ const undoStrip = document.querySelector("#undo-strip");
 const staging = new StagedMutationController({ delayMs: STAGE_DELAY_MS });
 let searchTimer = null;
 let viewRequest = 0;
+let snapshotZone = null;
+let boardStale = false;
+let weekStale = false;
+let weekSnapshotKey = null;
 
 const state = {
   route: routeFromPath(location.pathname),
@@ -122,6 +126,7 @@ function restoreVisibleState(snapshot, route) {
 }
 
 function stageMutation({ message, restore, commit }) {
+  ++viewRequest; // Discard reads started before the optimistic update.
   const route = state.route;
   const mutation = { restore, route };
   staging.stage({
@@ -259,6 +264,8 @@ function renderTaskCard(task, { full = false } = {}) {
   const card = document.createElement("article");
   card.className = `task-card ${expanded ? "expanded" : ""} ${task.pinned ? "pinned" : ""}`;
   card.tabIndex = 0;
+  card.dataset.taskId = task.id;
+  card.setAttribute("aria-expanded", String(expanded));
   applyCategoryVars(card, task);
   const main = document.createElement("div");
   main.className = "task-main";
@@ -282,9 +289,23 @@ function renderTaskCard(task, { full = false } = {}) {
   card.addEventListener("click", () => {
     clearTimeout(clickTimer);
     clickTimer = setTimeout(() => {
+      if (!card.isConnected) return;
       if (full) state.expandedItemId = expanded ? null : task.id;
       else state.expandedTaskId = expanded ? null : task.id;
-      render();
+      const list = card.parentElement;
+      const scrollTop = list.scrollTop;
+      const tapTop = card.getBoundingClientRect().top;
+      const keepFocus = card.contains(document.activeElement);
+      const previous = [...list.children].find(item => item !== card && item.classList.contains("expanded"));
+      if (previous) {
+        const oldTask = (full ? state.viewItems : state.snapshot.tasks).find(item => String(item.id) === previous.dataset.taskId);
+        if (oldTask) previous.replaceWith(renderTaskCard(oldTask, { full }));
+      }
+      const next = renderTaskCard(task, { full });
+      card.replaceWith(next);
+      if (keepFocus) next.focus({ preventScroll: true });
+      list.scrollTop = scrollTop;
+      list.scrollTop += next.getBoundingClientRect().top - tapTop;
     }, 180);
   });
   bindTaskDoubleTap(card, task, { full, complete: completeTask, cancelClick: () => clearTimeout(clickTimer) });
@@ -491,6 +512,22 @@ function renderEventPopover() {
   return popover;
 }
 
+function positionNowLine(line, now = new Date()) {
+  line.hidden = line.dataset.date !== localDateKey(now, zone());
+  line.style.top = `${minutesToPixels(localTimeMinutes(now, zone()), currentPixelsPerHour())}px`;
+}
+function renderNowLine(date) {
+  const line = document.createElement("div");
+  line.className = "now-line";
+  line.dataset.date = date;
+  line.setAttribute("aria-hidden", "true");
+  positionNowLine(line);
+  return line;
+}
+function tickClock() {
+  root.querySelectorAll(".now-line").forEach(line => positionNowLine(line));
+}
+
 function renderDay(day) {
   const pixelsPerHour = currentPixelsPerHour();
   const column = document.createElement("section");
@@ -517,13 +554,7 @@ function renderDay(day) {
     line.style.top = `${hour.top}px`;
     grid.appendChild(line);
   });
-  if (day.isToday) {
-    const now = new Date(state.snapshot?.now ?? new Date());
-    const line = document.createElement("div");
-    line.className = "now-line";
-    line.style.top = `${minutesToPixels(localTimeMinutes(now, zone()), pixelsPerHour)}px`;
-    grid.appendChild(line);
-  }
+  grid.appendChild(renderNowLine(day.date));
   layoutDayEvents(day.events, day.date, zone(), pixelsPerHour).forEach(event => grid.appendChild(renderEventCard(event, day)));
   column.appendChild(grid);
   return column;
@@ -686,7 +717,7 @@ function renderWeekView() {
   nav.append(previous, current, next);
   header.appendChild(nav);
   main.appendChild(header);
-  main.appendChild(renderWeekCalendar());
+  main.append(renderWeekCalendar(), renderStaleNotice(weekStale));
   return main;
 }
 
@@ -739,13 +770,7 @@ function renderWeekCalendar() {
       line.style.top = `${hour.top}px`;
       dayGrid.appendChild(line);
     });
-    if (key === localDateKey(new Date(), zone())) {
-      const now = new Date();
-      const line = document.createElement("div");
-      line.className = "now-line";
-      line.style.top = `${minutesToPixels(localTimeMinutes(now, zone()), currentPixelsPerHour())}px`;
-      dayGrid.appendChild(line);
-    }
+    dayGrid.appendChild(renderNowLine(key));
     const timed = state.viewItems.filter(event => event.time_kind === "timed" && onDay(event, key, zone()));
     layoutDayEvents(timed, key, zone(), currentPixelsPerHour()).forEach(event => dayGrid.appendChild(renderEventCard(event, { id: key, label: key })));
     column.appendChild(dayGrid);
@@ -755,7 +780,6 @@ function renderWeekCalendar() {
   wrap.appendChild(scroller);
   const popover = renderEventPopover();
   if (popover) wrap.appendChild(popover);
-  requestAnimationFrame(() => setInitialCalendarScroll());
   return wrap;
 }
 
@@ -1001,10 +1025,22 @@ function renderBoard() {
   const shell = document.createElement("main");
   shell.className = "board-shell";
   shell.append(renderBoardTasks(), renderDivider(), renderBoardCalendar());
+  shell.appendChild(renderStaleNotice(boardStale));
   return shell;
 }
 
-function render() {
+function renderStaleNotice(isStale) {
+  const notice = document.createElement("p");
+  notice.className = "board-stale";
+  notice.setAttribute("role", "status");
+  notice.hidden = !isStale;
+  notice.textContent = isStale ? "Refresh failed. Showing last saved view." : "";
+  return notice;
+}
+
+function render({ preserveScroll = false } = {}) {
+  const scrollers = ".task-list, .calendar-scroll";
+  const positions = preserveScroll ? [...root.querySelectorAll(scrollers)].map(n => [n.scrollTop, n.scrollLeft]) : null;
   if (state.loading) return renderLoading();
   if (state.error) return renderError();
   root.innerHTML = "";
@@ -1015,7 +1051,10 @@ function render() {
   if (overlay) root.appendChild(overlay);
   requestAnimationFrame(() => {
     measureCalendarScale();
-    setInitialCalendarScroll();
+    if (!positions) setInitialCalendarScroll();
+  });
+  if (positions) root.querySelectorAll(scrollers).forEach((node, i) => {
+    if (positions[i]) [node.scrollTop, node.scrollLeft] = positions[i];
   });
 }
 
@@ -1026,21 +1065,46 @@ async function loadChromeData() {
   state.tags = tags;
 }
 
+function showStaleness(stale, route = "board") {
+  if (route === "calendar") weekStale = stale;
+  else boardStale = stale;
+  const notice = root.querySelector(".board-stale");
+  if (!notice) return;
+  notice.textContent = stale ? "Refresh failed. Showing last saved view." : "";
+  notice.hidden = !stale;
+}
+
 async function loadBoard() {
   const request = ++viewRequest;
-  state.loading = true;
-  state.error = null;
-  render();
+  const requestedZone = zone();
+  const previous = snapshotZone === requestedZone && root.querySelector(".board-shell") ? state.snapshot : null;
+  if (!previous) {
+    boardStale = false;
+    state.loading = true;
+    state.error = null;
+    render();
+  }
+  const stillCurrent = () => request === viewRequest && state.route === "board" && zone() === requestedZone;
   try {
-    const snapshot = await getBoardSnapshot(zone());
-    if (request !== viewRequest || state.route !== "board") return;
+    const snapshot = await getBoardSnapshot(requestedZone);
+    if (!stillCurrent() || state.pendingMutation) return;
     state.snapshot = snapshot;
+    snapshotZone = requestedZone;
+    state.loading = false;
+    state.error = null;
+    if (!previous || boardContentKey(previous) !== boardContentKey(snapshot)) {
+      const focusedTask = document.activeElement?.closest?.("[data-task-id]")?.dataset.taskId;
+      render({ preserveScroll: Boolean(previous) });
+      if (focusedTask) [...root.querySelectorAll("[data-task-id]")]
+        .find(node => node.dataset.taskId === focusedTask)?.focus({ preventScroll: true });
+    }
+    showStaleness(false);
   } catch (error) {
-    if (request !== viewRequest || state.route !== "board") return;
-    state.error = error;
-  } finally {
-    if (request === viewRequest && state.route === "board") {
-      state.loading = false;
+    if (!stillCurrent()) return;
+    state.loading = false;
+    if (previous) showStaleness(true);
+    else {
+      state.error = error;
       render();
     }
   }
@@ -1077,21 +1141,34 @@ async function loadTaskView({ preserveControls = false } = {}) {
 
 async function loadCalendarView() {
   const request = ++viewRequest;
-  state.viewLoading = true;
-  state.error = null;
-  render();
+  const range = weekRange(state.weekStart);
+  const timezone = zone();
+  const key = JSON.stringify([range.start, timezone]);
+  const quiet = weekSnapshotKey === key && Boolean(root.querySelector(".week-scroll"));
+  const stillCurrent = () => request === viewRequest && state.route === "calendar" && zone() === timezone;
+  if (!quiet) {
+    weekStale = false;
+    state.viewLoading = true;
+    state.error = null;
+    render();
+  }
   try {
-    const range = weekRange(state.weekStart);
-    const items = await listWeekEvents({ weekStart: range.start, weekEnd: range.endExclusive, timezone: zone() });
-    if (request !== viewRequest || state.route !== "calendar") return;
+    const items = await listWeekEvents({ weekStart: range.start, weekEnd: range.endExclusive, timezone });
+    if (!stillCurrent()) return;
+    const changed = JSON.stringify(items) !== JSON.stringify(state.viewItems);
     state.viewItems = items;
+    weekSnapshotKey = key;
+    state.viewLoading = false;
+    state.loading = false;
+    if (!quiet || changed) render({ preserveScroll: quiet });
+    showStaleness(false, "calendar");
   } catch (error) {
-    if (request !== viewRequest || state.route !== "calendar") return;
-    state.error = error;
-  } finally {
-    if (request === viewRequest && state.route === "calendar") {
-      state.viewLoading = false;
-      state.loading = false;
+    if (!stillCurrent()) return;
+    state.viewLoading = false;
+    state.loading = false;
+    if (quiet) showStaleness(true, "calendar");
+    else {
+      state.error = error;
       render();
     }
   }
@@ -1138,7 +1215,12 @@ window.addEventListener("popstate", () => {
 });
 window.addEventListener("resize", () => requestAnimationFrame(measureCalendarScale));
 window.addEventListener("focus", () => {
-  if (!state.pendingMutation) loadCurrentView();
+  if (!state.pendingMutation) {
+    tickClock();
+    if (state.route === "board") loadBoard();
+    else if (state.route === "calendar") loadCalendarView();
+    else loadCurrentView();
+  }
 });
 
 async function autoRefresh() {
@@ -1151,6 +1233,13 @@ async function autoRefresh() {
 
 loadCurrentView();
 setInterval(autoRefresh, AUTO_REFRESH_MS);
+function scheduleClockTick() {
+  setTimeout(() => {
+    tickClock();
+    scheduleClockTick();
+  }, 60_000 - Date.now() % 60_000);
+}
+scheduleClockTick();
 
 // Installation support is optional and must never block the board.
 if ("serviceWorker" in navigator) {

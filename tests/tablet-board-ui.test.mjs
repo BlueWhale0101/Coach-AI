@@ -236,3 +236,26 @@ test("overnight placement clips at midnight on either side of a spring transitio
   assert.deepEqual(render("2026-03-08").map(p => [p.top, p.height]), [[0, 120], [180, 1260]]);
   assert.deepEqual(render("2026-03-09"), []);
 });
+
+test("tablet clock and task disclosure do not rebuild the board", async () => {
+  const source = await readFile(new URL("../tablet-board/board.mjs", import.meta.url), "utf8");
+  const clock = source.slice(source.indexOf("function tickClock()"), source.indexOf("function renderDay("));
+  assert.match(clock, /querySelectorAll\("\.now-line"\)/);
+  assert.doesNotMatch(clock, /getBoardSnapshot|render\(/);
+  assert.match(source, /60_000 - Date.now\(\) % 60_000/);
+  const task = source.slice(source.indexOf("let clickTimer"), source.indexOf("bindTaskDoubleTap(card"));
+  assert.match(task, /card.replaceWith\(next\)/);
+  assert.match(task, /next.focus\(\{ preventScroll: true \}\)/);
+  assert.doesNotMatch(task, /\brender\(\)/);
+  const css = await readFile(new URL("../tablet-board/styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.task-list\s*\{[^}]*grid-auto-rows:\s*max-content/);
+  assert.match(css, /\.task-details\s*\{[^}]*background:\s*var\(--raised\)/);
+});
+
+test("changing server metadata alone cannot trigger dashboard redraw", async () => {
+  const { boardContentKey } = await import("../tablet-board/view-helpers.mjs");
+  const first = { now: "2027-01-01T01:00:00Z", metadata: { now: "2027-01-01T01:00:00Z", generated_at: "1" }, tasks: [{ title: "Keep reading" }], days: [] };
+  const second = { ...first, now: "2027-01-01T01:05:00Z", metadata: { now: "2027-01-01T01:05:00Z", generated_at: "2" } };
+  assert.equal(boardContentKey(first), boardContentKey(second));
+  assert.notEqual(boardContentKey(first), boardContentKey({ ...second, tasks: [] }));
+});
