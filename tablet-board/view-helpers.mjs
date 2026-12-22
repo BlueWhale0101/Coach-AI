@@ -116,3 +116,8 @@ export function onDay(event, day, zone) {
   return localDateKey(new Date(event.starts_at), zone) <= day &&
     localDateKey(new Date(Date.parse(event.ends_at) - 1), zone) >= day;
 }
+
+// Include what the board renders, not server timestamps or envelope metadata.
+export function boardContentKey({ tasks, days }) {
+  return JSON.stringify([tasks, days]);
+}
